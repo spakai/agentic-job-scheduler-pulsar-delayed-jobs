@@ -3,6 +3,8 @@
 Status: Proposed implementation specification
 Date: 2026-12-30
 
+Architecture: [arc42 architecture and runtime views](arc42.md)
+
 ## 1. Goal and baseline
 
 Build a Java 21 / Vert.x job scheduler that preserves the capabilities of
