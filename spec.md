@@ -1,7 +1,7 @@
 # Agentic job scheduler with Pulsar delayed jobs
 
 Status: Proposed implementation specification
-Date: 2026-12-29
+Date: 2026-12-30
 
 ## 1. Goal and baseline
 
@@ -32,7 +32,7 @@ that the Pulsar version works.
 | Parallel jobs | Different jobIds execute concurrently, including within one partition |
 | Independent roles | Main, retry, and HTTP processes scale separately |
 | Adaptive main concurrency | Preserve process-wide limits, fairness, latency and typed dependency-pressure signals |
-| Slower retries | Separate retry consumers with concurrency and start-rate limits |
+| Jittered retries | Fresh random 0–300-second delay per failed attempt, with separate concurrency and start-rate limits |
 | Attempt budget | Decrement remainingAttempts once per failed handler execution |
 | DLQ | Exhausted jobs and invalid records have bounded, sanitized dead letters |
 | Bounded memory | Count/byte watermarks cover received work through confirmed source acknowledgment |
@@ -95,10 +95,27 @@ subscriptions start at Earliest; restarts reuse the existing subscription cursor
 Never reset a subscription automatically. Validate partition counts and routing
 configuration at startup, and keep counts fixed for this increment.
 
-Use `Key_Shared` worker subscriptions to retain stable key ownership and local
-per-job gates. Disable producer batching initially and use consistent keyed
-routing across producers. Do not enable out-of-order key handoff during ownership
-changes. Late older-owner side effects still require duplicate-safe handlers.
+### Subscription choice and key redistribution
+
+Native delayed delivery and per-job consumer affinity are both required.
+Use durable `Key_Shared` subscriptions for both `job-main-v2` and
+`job-retry-v2`. Reject incompatible subscription types at startup.
+`Failover` lacks native delayed delivery and `Shared` lacks per-key affinity.
+Neither is a fallback. Workers consume directly from their respective topics.
+
+Use `KeySharedPolicy.autoSplitHashRange()` with
+`allowOutOfOrderDelivery(false)`. Route by canonical `jobId` consistently
+across HTTP, direct and retry producers. Keep batching disabled initially.
+Any future batching must be key-based and pass the routing tests first.
+
+When consumers join or leave, Pulsar can redistribute key hash ranges within
+each partition. Unacknowledged messages can delay transfer of affected keys.
+Keep local per-job gates during stable ownership. A disconnected handler can
+still finish after reassignment, so external effects must remain idempotent.
+Affinity applies independently to each subscription and does not impose
+submission order across different due times.
+
+### Native delayed delivery
 
 Pulsar supports delayed delivery on Shared and Key_Shared subscriptions. Producers
 set `deliverAt` to the absolute due time; `deliverAfter` is also available, but
@@ -250,12 +267,29 @@ A failed send retries the same encoded handoff without rerunning the handler or
 decrementing the budget again. Preserve the jobId gate through pending handoff;
 release the handler permit only when the handler actually stops.
 
-The default retry policy preserves upstream behavior: retryAt is the failure
-time, with throughput controlled by the retry workers. An optional fixed
-`RETRY_DELAY_SECONDS` uses Pulsar delayed delivery; default 0. Do not reapply the
-original 5-minute/50-minute/7-day delay on every attempt. Retries default to two
-concurrent handlers and one start per second per process, burst one; scaling
-processes increases aggregate limits.
+After each failed handler attempt with remaining budget, sample a fresh uniform
+random integer `retryDelaySeconds` from 0 through 300 inclusive and compute
+`retryAt = failureTime + retryDelaySeconds`. Set Pulsar `deliverAt` to retryAt.
+Zero means immediately eligible; otherwise execute as soon as that timestamp,
+worker capacity, the per-job gate, and retry rate limits permit. This is bounded
+random jitter, not exponential backoff or a guaranteed start within five minutes.
+
+Sample once when constructing a logical handoff and retain the resulting retryAt
+in its encoded envelope. Publication failures must resend the same handoff and
+timestamp, without resampling or moving the deadline. If publication succeeds
+after retryAt, the retry is immediately eligible. A subsequent failed handler
+attempt samples a new delay independently. Crash/replay can reconstruct a handoff
+with a different sample because no durable handoff deduplication store exists.
+
+Never reapply the original 5-minute/50-minute/7-day delay on retries. For example,
+a job due seven days after admission that fails at its first execution and draws
+42 seconds becomes retry-eligible 42 seconds after that failure, not seven days
+later. Merely receiving a job or encountering a broker publication failure does
+not create a new handler attempt or a new retry delay.
+
+Retries retain the upstream capacity defaults of two concurrent handlers and one
+start per second per process, burst one; scaling processes increases aggregate
+limits. These limits may delay actual execution beyond retryAt.
 
 All handler failures, including permanent failures and confirmed timeouts, use
 the remaining-attempt budget. Invalid records go directly to DLQ without a
@@ -350,8 +384,8 @@ in the job execution path.
 | A05 | Future jobs consume no handler permits or application-retained slots before broker delivery |
 | A06 | Same-job handlers serialize under stable ownership; different jobs run concurrently; main/retry overlap is documented |
 | A07 | Success acknowledges only its message; an unfinished sibling remains replayable |
-| A08 | Failure budget progresses 3 -> 2 -> 1 -> 0; retry limits and optional retry delay hold |
-| A09 | Failed retry/DLQ send retains source and retries identical handoff without rerunning handler |
+| A08 | Failure budget progresses 3 -> 2 -> 1 -> 0; each failed attempt with budget draws uniform integer jitter in [0, 300] seconds; zero is immediately eligible, 300 waits five minutes, and original schedule delay is never reapplied |
+| A09 | Failed retry/DLQ send retains source and retries identical handoff without rerunning handler; retryAt is unchanged, jitter is not resampled, and overdue publication is immediately eligible |
 | A10 | Crash after success/handoff but before acknowledgment demonstrates permitted duplicates with stable identities |
 | A11 | Broker/worker restarts preserve due times and delayed backlog; overdue work resumes without resetting delay |
 | A12 | Wrong key/routing, malformed/oversized input, unknown fields, invalid delay, and conflicting scheduling fields are rejected or bounded-DLQ routed |
@@ -363,9 +397,15 @@ in the job execution path.
 | A18 | Compose demonstrates independent HTTP/main/retry roles, persistence, DLQ, and all delay examples |
 | A19 | Ambiguous HTTP timeout and duplicate submission preserve documented at-least-once semantics |
 | A20 | Scheduled/eligible backlog and lateness metrics distinguish healthy waiting from overdue work |
+| A21 | Verify both subscriptions use ordered Key_Shared auto-splitting. Reject Shared, Failover and Exclusive configurations. Confirm same-key affinity and concurrent processing of different keys on one partition. |
+| A22 | Add and gracefully remove consumers with an unacknowledged message on a moving key. Verify ordered handoff for immediately eligible messages, progress on unaffected keys and no lost work. Record handoff latency. |
+| A23 | Kill the active key owner before acknowledgment. Verify redelivery with stable identities, stale-callback protection and duplicate-safe test effects. Delayed main and jittered retry messages retain their published due times through redistribution and never start early within clock tolerance. |
 
-Use injected clocks for unit tests of the full seven-day arithmetic and boundary
-conditions. Use short real delays for routine Testcontainers integration tests;
+Use injected clocks and an injectable random source for unit tests of seven-day
+arithmetic, retry jitter endpoints, fresh sampling after subsequent handler
+failures, and stable retryAt across publication retries. Verify that a seven-day
+job failing when due uses only the sampled 0–300-second retry delay. Use short
+real delays for routine Testcontainers integration tests;
 advancing an application fake clock does not advance a live broker clock.
 Run actual five-minute and fifty-minute end-to-end checks, plus a seven-day soak
 with worker/broker restarts and recorded admission, due, and start timestamps.
